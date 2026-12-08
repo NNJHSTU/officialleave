@@ -402,6 +402,23 @@ textarea:focus {
   display: none;
 }
 
+/* 列印分頁量測用：在畫面外以 A4 尺寸實際排版，量出內容高度（看不到、不影響操作） */
+.print-pages.is-measuring {
+  display: block;
+  left: -10000px;
+  pointer-events: none;
+  position: fixed;
+  top: 0;
+  visibility: hidden;
+  width: 210mm;
+}
+
+.print-pages.is-measuring .print-page {
+  height: 297mm;
+  overflow: hidden;
+  width: 210mm;
+}
+
 .print-page {
   background: #fff;
   color: #000;

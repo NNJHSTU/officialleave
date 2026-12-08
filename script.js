@@ -1360,110 +1360,111 @@ function getActivityDetails() {
   };
 }
 
-// 動態計算 A4 列印分頁容量，避免跨多班級導師簽名或多日時段明細爆版
-function getPrintPaginationMetrics(details, classCountNum) {
-  const timeLines = (details.timeRange || "").split("\n").length;
-  const reasonText = details.reason || "";
-  const reasonLines = Math.max(
-    1,
-    reasonText.split("\n").reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / 32)), 0)
-  );
+// ===== 列印分頁：用瀏覽器實際排版量測高度，再決定每頁放多少學生 =====
+// 舊版用「列數」估算容量，班級多、每班人數少，或老師電腦字型、字級不同時會估錯而爆版。
+// 現在改成先在畫面外以 A4 尺寸實際排一次版，量出真正的高度後再分頁。
+const PRINT_FIT_GAP_PX = 8; // 內容與頁尾之間至少保留的空隙，也吸收螢幕與列印排版的細微誤差
+let refreshPrintLayout = null; // 記住最後一次產生列印頁的方式，字型載入完成或列印前重新排版
 
-  const extraHeaderLines = Math.max(0, timeLines - 1) + Math.max(0, reasonLines - 1);
-  const extraRowsPenalty = Math.ceil(extraHeaderLines * 0.75);
-
-  const firstPageCapacity = Math.max(8, 18 - extraRowsPenalty);
-  const middlePageCapacity = 27;
-
-  // 導師簽名區為雙欄，每列高度約等於 1.35 列學生表格，外加核章欄基本保留高度
-  const mentorGridRows = Math.ceil(Math.max(1, classCountNum) / 2);
-  const extraMentorRows = Math.max(0, mentorGridRows - 2);
-  const lastPageReserve = Math.min(22, 8 + Math.ceil(extraMentorRows * 1.35));
-
-  return {
-    firstPageCapacity,
-    middlePageCapacity,
-    lastPageReserve,
-  };
+function withPrintMeasuring(fn) {
+  printPages.classList.add("is-measuring");
+  try {
+    return fn();
+  } finally {
+    printPages.classList.remove("is-measuring");
+  }
 }
 
-function paginateClassBlocks(groups, firstPageCapacity, middlePageCapacity, lastPageReserve) {
-  function getRemainingRows(blocks) {
-    return blocks.reduce((sum, b) => sum + 1 + Math.ceil(b.students.length / 2), 0);
+// 把單一頁放進量測區，回傳超出可用高度多少 px（<= 0 代表放得下）
+function measurePrintPageOverflow(pageHtml) {
+  printPages.innerHTML = pageHtml;
+  const page = printPages.querySelector(".print-page");
+  if (!page) return 0;
+
+  const pageRect = page.getBoundingClientRect();
+  const footer = page.querySelector(".print-footer");
+  const paddingBottom = parseFloat(getComputedStyle(page).paddingBottom) || 0;
+  let limit = pageRect.height - paddingBottom;
+  if (footer) {
+    limit = Math.min(limit, footer.getBoundingClientRect().top - pageRect.top - PRINT_FIT_GAP_PX);
   }
 
-  const sortedClasses = [...groups.keys()].sort();
-  const blocks = sortedClasses.map((code) => ({
+  let contentBottom = 0;
+  for (const child of page.children) {
+    if (child === footer) continue;
+    contentBottom = Math.max(contentBottom, child.getBoundingClientRect().bottom - pageRect.top);
+  }
+  return contentBottom - limit;
+}
+
+// 依實際量測把各班學生分配到各頁。
+// renderPage(pieces, { pageIndex, totalPages, isLast }) 需回傳一整頁 <article class="print-page"> 的 HTML。
+// rowStep：一列放幾位學生（公假單雙欄為 2，簽到表單欄為 1），跨頁時以整列為單位切開。
+function paginateByMeasurement(groups, renderPage, rowStep) {
+  const queue = [...groups.keys()].sort().map((code) => ({
     classCode: code,
     students: [...groups.get(code)],
     isContinuation: false,
   }));
-
   const pages = [];
-  let currentPage = [];
-  let currentCapacity = firstPageCapacity;
-  let remainingCapacity = currentCapacity;
+  let current = [];
 
-  while (blocks.length > 0) {
-    const totalRemainingRows = getRemainingRows(blocks);
+  const fits = (pieces, pageIndex, isLast) =>
+    measurePrintPageOverflow(renderPage(pieces, { pageIndex, totalPages: 1, isLast })) <= 0;
+  const pieceOf = (block, count, hasContinuation) => ({
+    classCode: block.classCode,
+    students: block.students.slice(0, count),
+    isContinuation: block.isContinuation,
+    hasContinuation,
+  });
 
-    // 判斷本頁若作為最後一頁，扣除簽名保留區後是否放得下所有剩餘學生
-    const maxRowsIfLastPage = remainingCapacity - lastPageReserve;
-    let capacityLimit = remainingCapacity;
+  while (queue.length > 0) {
+    const block = queue[0];
+    const pageIndex = pages.length;
+    const whole = pieceOf(block, block.students.length, false);
 
-    if (totalRemainingRows > maxRowsIfLastPage && totalRemainingRows <= remainingCapacity + 1) {
-      // 剩餘學生加上簽名區會超過本頁，故保留至少 2 列學生推到下一頁與簽名區一起印出
-      capacityLimit = Math.max(2, Math.min(remainingCapacity, totalRemainingRows - 2));
-    }
-
-    if (capacityLimit <= 1) {
-      pages.push(currentPage);
-      currentPage = [];
-      currentCapacity = middlePageCapacity;
-      remainingCapacity = currentCapacity;
+    if (fits([...current, whole], pageIndex, false)) {
+      current.push(whole);
+      queue.shift();
       continue;
     }
 
-    const block = blocks[0];
-    const rowsNeeded = 1 + Math.ceil(block.students.length / 2);
-
-    if (rowsNeeded <= capacityLimit) {
-      currentPage.push({
-        classCode: block.classCode,
-        students: block.students,
-        isContinuation: block.isContinuation,
-        hasContinuation: false,
-      });
-      remainingCapacity -= rowsNeeded;
-      blocks.shift();
-    } else {
-      const maxStudentRows = capacityLimit - 1;
-      const maxStudents = maxStudentRows * 2;
-
-      if (maxStudents > 0) {
-        const fitStudents = block.students.slice(0, maxStudents);
-        currentPage.push({
-          classCode: block.classCode,
-          students: fitStudents,
-          isContinuation: block.isContinuation,
-          hasContinuation: true,
-        });
-        block.students = block.students.slice(maxStudents);
-        block.isContinuation = true;
+    // 整班放不下：找出本頁最多還能再放幾列（二分搜尋）
+    let lo = 0;
+    let hi = Math.floor((block.students.length - 1) / rowStep);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (fits([...current, pieceOf(block, mid * rowStep, true)], pageIndex, false)) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
       }
-
-      pages.push(currentPage);
-      currentPage = [];
-      currentCapacity = middlePageCapacity;
-      remainingCapacity = currentCapacity;
     }
+
+    let count = lo * rowStep;
+    if (count === 0 && current.length === 0) {
+      // 極端情況：空白頁連一列都放不下，仍至少放一列，避免無限迴圈
+      count = Math.min(rowStep, block.students.length);
+    }
+
+    if (count >= block.students.length) {
+      current.push(whole);
+      queue.shift();
+    } else if (count > 0) {
+      current.push(pieceOf(block, count, true));
+      block.students = block.students.slice(count);
+      block.isContinuation = true;
+    }
+
+    pages.push(current);
+    current = [];
   }
 
-  if (currentPage.length > 0) {
-    pages.push(currentPage);
+  if (current.length > 0 || pages.length === 0) {
+    pages.push(current);
   }
 
-  return pages;
+  return { pages, fits };
 }
 
 function renderPrintClassBlock(classCode, students, isContinuation, hasContinuation) {
@@ -1539,11 +1540,11 @@ function renderPrintClassBlock(classCode, students, isContinuation, hasContinuat
 }
 
 function renderPrintPages(students, groups) {
+  refreshPrintLayout = () => renderPrintPages(students, groups);
+
   const details = getActivityDetails();
-  const { firstPageCapacity, middlePageCapacity, lastPageReserve } = getPrintPaginationMetrics(details, groups.size);
-  const pages = paginateClassBlocks(groups, firstPageCapacity, middlePageCapacity, lastPageReserve);
-  const totalPages = Math.max(1, pages.length);
   const school = details.schoolName;
+  const classCodes = [...groups.keys()];
 
   const sortedClasses = [...groups.keys()].sort();
   const breakdownText = sortedClasses.map((code) => `${readableClass(code)}：${groups.get(code).length}人`).join("、");
@@ -1551,18 +1552,13 @@ function renderPrintPages(students, groups) {
     ? `<div class="print-stats-summary" style="font-size: 0.85rem; margin-bottom: 8px; color: #333; font-weight: 700;">公假統計：共 ${groups.size} 班，計 ${students.length} 人（${breakdownText}）</div>`
     : "";
 
-  const effectivePages = pages.length ? pages : [[]];
+  const renderPage = (pageBlocks, { pageIndex, totalPages, isLast }) => {
+    const isFirst = pageIndex === 0;
+    const blocksHtml = pageBlocks
+      .map((pb) => renderPrintClassBlock(pb.classCode, pb.students, pb.isContinuation, pb.hasContinuation))
+      .join("");
 
-  printPages.innerHTML = effectivePages
-    .map((pageBlocks, pageIndex) => {
-      const isFirst = pageIndex === 0;
-      const isLast = pageIndex === totalPages - 1;
-
-      const blocksHtml = pageBlocks
-        .map((pb) => renderPrintClassBlock(pb.classCode, pb.students, pb.isContinuation, pb.hasContinuation))
-        .join("");
-
-      return `
+    return `
         <article class="print-page">
           <header class="print-header">
             <h2>${escapeHtml(school)}學生公假單請示單</h2>
@@ -1573,11 +1569,49 @@ function renderPrintPages(students, groups) {
             ${isFirst ? statsSummaryHtml : ""}
             ${students.length ? blocksHtml : '<div class="empty-state">尚未輸入學生名單</div>'}
           </section>
-          ${isLast ? renderPrintSignatures([...groups.keys()]) : ""}
+          ${isLast ? renderPrintSignatures(classCodes) : ""}
           <footer class="print-footer">第 ${pageIndex + 1} 頁，共 ${totalPages} 頁</footer>
         </article>
       `;
-    })
+  };
+
+  const pages = withPrintMeasuring(() => {
+    const { pages: result, fits } = paginateByMeasurement(groups, renderPage, 2);
+
+    // 導師簽名與核章欄要印在最後一頁；放不下時，把最後兩列學生一起帶到下一頁，避免出現只有簽名欄的空頁
+    const lastIndex = result.length - 1;
+    if (!fits(result[lastIndex], lastIndex, true)) {
+      const lastPage = result[lastIndex];
+      const tail = lastPage[lastPage.length - 1];
+      const carry = [];
+
+      if (tail) {
+        let carryCount = Math.min(tail.students.length, 2 * 2);
+        if (lastPage.length === 1 && carryCount === tail.students.length) {
+          // 這頁只有這一段學生，至少留一列在原頁
+          carryCount = Math.max(0, tail.students.length - 2);
+        }
+        if (carryCount > 0 && carryCount === tail.students.length) {
+          lastPage.pop();
+          carry.push(tail);
+        } else if (carryCount > 0) {
+          const keep = tail.students.length - carryCount;
+          lastPage[lastPage.length - 1] = { ...tail, students: tail.students.slice(0, keep), hasContinuation: true };
+          carry.push({ ...tail, students: tail.students.slice(keep), isContinuation: true });
+        }
+      }
+
+      result.push(carry);
+    }
+
+    return result;
+  });
+
+  const totalPages = pages.length;
+  printPages.innerHTML = pages
+    .map((pageBlocks, pageIndex) =>
+      renderPage(pageBlocks, { pageIndex, totalPages, isLast: pageIndex === totalPages - 1 })
+    )
     .join("");
 }
 
@@ -1649,69 +1683,6 @@ function renderSignInInfoTable(dayInfo, dayIndex, totalDays) {
       <div class="full"><strong>帶隊教師簽章</strong><span style="border: 0; background: transparent;"></span></div>
     </section>
   `;
-}
-
-function paginateSignInClassBlocks(groups, firstPageCapacity, middlePageCapacity) {
-  const sortedClasses = [...groups.keys()].sort();
-  const blocks = sortedClasses.map((code) => ({
-    classCode: code,
-    students: [...groups.get(code)],
-    isContinuation: false,
-  }));
-
-  const pages = [];
-  let currentPage = [];
-  let currentCapacity = firstPageCapacity;
-  let remainingCapacity = currentCapacity;
-
-  while (blocks.length > 0) {
-    if (remainingCapacity <= 1) {
-      pages.push(currentPage);
-      currentPage = [];
-      currentCapacity = middlePageCapacity;
-      remainingCapacity = currentCapacity;
-      continue;
-    }
-
-    const block = blocks[0];
-    const rowsNeeded = 1 + block.students.length;
-
-    if (rowsNeeded <= remainingCapacity) {
-      currentPage.push({
-        classCode: block.classCode,
-        students: block.students,
-        isContinuation: block.isContinuation,
-        hasContinuation: false,
-      });
-      remainingCapacity -= rowsNeeded;
-      blocks.shift();
-    } else {
-      const maxStudents = remainingCapacity - 1;
-
-      if (maxStudents > 0) {
-        const fitStudents = block.students.slice(0, maxStudents);
-        currentPage.push({
-          classCode: block.classCode,
-          students: fitStudents,
-          isContinuation: block.isContinuation,
-          hasContinuation: true,
-        });
-        block.students = block.students.slice(maxStudents);
-        block.isContinuation = true;
-      }
-
-      pages.push(currentPage);
-      currentPage = [];
-      currentCapacity = middlePageCapacity;
-      remainingCapacity = currentCapacity;
-    }
-  }
-
-  if (currentPage.length > 0) {
-    pages.push(currentPage);
-  }
-
-  return pages;
 }
 
 function renderSignInClassBlock(classCode, students, isContinuation, hasContinuation) {
@@ -1812,6 +1783,8 @@ function renderSignInPreview(students, groups) {
 
 // 方案一：跨日活動時，依每一天獨立產生一份簽到表
 function renderSignInPages(students, groups) {
+  refreshPrintLayout = () => renderSignInPages(students, groups);
+
   const details = getActivityDetails();
   const school = details.schoolName;
   const scheduleDays =
@@ -1834,23 +1807,16 @@ function renderSignInPages(students, groups) {
     : "";
 
   const totalDays = scheduleDays.length;
-  const allDayArticles = [];
 
-  scheduleDays.forEach((dayInfo, dayIndex) => {
-    const pages = paginateSignInClassBlocks(groups, 11, 18);
-    const effectivePages = pages.length ? pages : [[]];
-    const totalPagesForDay = effectivePages.length;
+  const renderDayPage = (dayInfo, dayIndex) => (pageBlocks, { pageIndex, totalPages }) => {
+    const isFirst = pageIndex === 0;
+    const blocksHtml = pageBlocks
+      .map((pb) => renderSignInClassBlock(pb.classCode, pb.students, pb.isContinuation, pb.hasContinuation))
+      .join("");
     const dayHeaderSuffix = totalDays > 1 ? `（${dayInfo.shortDate}）` : "";
+    const footerPrefix = totalDays > 1 ? `${escapeHtml(dayInfo.formattedDateWithWeekday)} — ` : "";
 
-    effectivePages.forEach((pageBlocks, pageIndex) => {
-      const isFirst = pageIndex === 0;
-      const blocksHtml = pageBlocks
-        .map((pb) => renderSignInClassBlock(pb.classCode, pb.students, pb.isContinuation, pb.hasContinuation))
-        .join("");
-
-      const footerPrefix = totalDays > 1 ? `${escapeHtml(dayInfo.formattedDateWithWeekday)} — ` : "";
-
-      allDayArticles.push(`
+    return `
         <article class="print-page">
           <header class="print-header">
             <h2>${escapeHtml(school)}學生公假活動簽到表</h2>
@@ -1865,13 +1831,23 @@ function renderSignInPages(students, groups) {
             ${isFirst ? statsSummaryHtml : ""}
             ${students.length ? blocksHtml : '<div class="empty-state">尚未輸入學生名單</div>'}
           </section>
-          <footer class="print-footer">${footerPrefix}第 ${pageIndex + 1} 頁，共 ${totalPagesForDay} 頁</footer>
+          <footer class="print-footer">${footerPrefix}第 ${pageIndex + 1} 頁，共 ${totalPages} 頁</footer>
         </article>
-      `);
-    });
-  });
+      `;
+  };
 
-  printPages.innerHTML = allDayArticles.join("");
+  const dayPages = withPrintMeasuring(() =>
+    scheduleDays.map((dayInfo, dayIndex) => paginateByMeasurement(groups, renderDayPage(dayInfo, dayIndex), 1).pages)
+  );
+
+  printPages.innerHTML = dayPages
+    .map((pages, dayIndex) => {
+      const render = renderDayPage(scheduleDays[dayIndex], dayIndex);
+      return pages
+        .map((pageBlocks, pageIndex) => render(pageBlocks, { pageIndex, totalPages: pages.length }))
+        .join("");
+    })
+    .join("");
 }
 
 function escapeHtml(value) {
@@ -2175,19 +2151,33 @@ if (addDailyRowBtn) {
 
 document.querySelector("#loadSampleBtn").addEventListener("click", loadSample);
 document.querySelector("#clearBtn").addEventListener("click", clearAll);
-document.querySelector("#printBtn").addEventListener("click", () => {
+// 列印前先等字型載入完成，再依實際排版重新分頁，避免字型還沒載好就量測
+async function printWithFreshLayout(render) {
+  try {
+    if (document.fonts && document.fonts.ready) await document.fonts.ready;
+  } catch (error) {
+    // 字型載入失敗時仍以目前字型排版
+  }
   const { students } = getStudents();
   const groups = groupByClass(students);
-  renderPrintPages(students, groups);
+  render(students, groups);
   window.print();
+}
+
+document.querySelector("#printBtn").addEventListener("click", () => printWithFreshLayout(renderPrintPages));
+document.querySelector("#printSignInBtn").addEventListener("click", () => printWithFreshLayout(renderSignInPages));
+
+// 用瀏覽器選單或 Ctrl+P 列印時，也重新量測一次
+window.addEventListener("beforeprint", () => {
+  if (refreshPrintLayout && !document.body.classList.contains("print-namelist")) refreshPrintLayout();
 });
 
-document.querySelector("#printSignInBtn").addEventListener("click", () => {
-  const { students } = getStudents();
-  const groups = groupByClass(students);
-  renderSignInPages(students, groups);
-  window.print();
-});
+// 網路字型（芫荽）晚一點才載入完成時，字寬字高會改變，要重新分頁
+if (document.fonts && document.fonts.addEventListener) {
+  document.fonts.addEventListener("loadingdone", () => {
+    if (refreshPrintLayout) refreshPrintLayout();
+  });
+}
 
 const excelUpload = document.querySelector("#excelUpload");
 const clearRosterBtn = document.querySelector("#clearRosterBtn");
